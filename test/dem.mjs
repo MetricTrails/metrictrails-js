@@ -24,3 +24,32 @@ for (const declared of [true, false]) {
   assert.ok(ele.every((v) => Number.isNaN(v) || Math.abs(v - 5) < 1e-6));
   console.log(`PASS  void ${declared ? "declared" : "not declared"}`);
 }
+
+// cells contaminated by voids are dropped, steep terrain is kept
+const line = { lon: Array.from({ length: 820 }, (_, i) => ((tx + 0.1 + (0.8 * i) / 819) / 2 ** z) * 360 - 180), lat: new Array(820).fill(lat) };
+async function elevation(profile) {
+  const file = await writeArrayBuffer(Float32Array.from({ length: 512 * 512 }, (_, i) => profile[i % 512]), { width: 512, height: 512,
+    ModelPixelScale: [side / 512, side / 512, 0], ModelTiepoint: [0, 0, 0, -half + tx * side, half - ty * side, 0],
+    ProjectedCSTypeGeoKey: 3857, GTModelTypeGeoKey: 1 });
+  const dem = await mt.get_dem(line, { buffer: 50, fetchFn: async () => ({ ok: true, arrayBuffer: async () => file }) });
+  return (await mt.ele_correction(line, { dem })).ele;
+}
+const range = (ele) => { const v = ele.filter((e) => !Number.isNaN(e)); return [Math.min(...v), Math.max(...v)]; };
+const near = (a, b) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < 1e-3, `${a} is not ${b}`));
+
+// by the water: a ramp from a void, and a shallower isolated cell
+const water = new Array(512).fill(5);
+[-14940, -13924, -9856, -4773, -690].forEach((v, i) => { water[120 + i] = v; });
+water[160] = -60;
+near(range(await elevation(water)), [5, 5]);
+// by a mountain lake
+const lake = new Array(512).fill(2000);
+lake[160] = 1500;
+near(range(await elevation(lake)), [2000, 2000]);
+console.log("PASS  contaminated cells");
+// the shore of the Dead Sea, slopes of 30 m per cell and a cliff of 200 m
+const relief = Array.from({ length: 512 }, (_, i) => (i < 200 ? -430 : i < 215 ? -400 + 30 * (i - 200) : i < 300 ? 20 : 220));
+const kept = await elevation(relief);
+assert.ok(!kept.some(Number.isNaN));
+near(range(kept), [-430, 220]);
+console.log("PASS  steep terrain");

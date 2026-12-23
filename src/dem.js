@@ -216,6 +216,30 @@ export function dem_tiles(data, { z = 14, buffer = 500 } = {}) {
   return { tiles, epsg, x, y };
 }
 
+// Cells that a void contaminated when the terrain tiles were made become NA. They
+// fall from a neighbouring cell at a slope that terrain does not have: more than
+// 10 m per metre of cell below sea level, 60 above it (about 48 and 287 m at z = 14).
+function dropSpikes(dem) {
+  const { values: v, nrow, ncol, xres: cell } = dem;
+  const spikes = [];
+  for (let r = 0; r < nrow; r++) {
+    for (let c = 0; c < ncol; c++) {
+      const value = v[r * ncol + c];
+      if (Number.isNaN(value)) continue;
+      let top = value;
+      for (let i = Math.max(r - 1, 0); i <= Math.min(r + 1, nrow - 1); i++) {
+        for (let j = Math.max(c - 1, 0); j <= Math.min(c + 1, ncol - 1); j++) {
+          if (v[i * ncol + j] > top) top = v[i * ncol + j];
+        }
+      }
+      const fall = top - value;
+      if (fall > 60 * cell || (value < 0 && fall > 10 * cell)) spikes.push(r * ncol + c);
+    }
+  }
+  for (const k of spikes) v[k] = NaN;
+  return dem;
+}
+
 // Download Terrain Tiles around the stream and mosaic them (EPSG:3857, see above)
 export async function get_dem(data, { z = 14, buffer = 500, max_tiles = Infinity, fetchFn = globalThis.fetch } = {}) {
   checkColumns(data, ["lon", "lat"], "get_dem");
@@ -231,7 +255,7 @@ export async function get_dem(data, { z = 14, buffer = 500, max_tiles = Infinity
         const resp = await fetchFn(url);
         if (resp.ok) raster = await read_raster(await resp.arrayBuffer());
         // voids become NA before any interpolation, declared by the file or not (-32768)
-        if (raster) raster.values = raster.values.map((v) => (v < -11000 ? NaN : v));
+        if (raster) raster.values = raster.values.map((v) => (v < -500 ? NaN : v));
       } catch (e) {
         raster = null;
       }
@@ -247,7 +271,7 @@ export async function get_dem(data, { z = 14, buffer = 500, max_tiles = Infinity
   const ymin = Math.min(...rasters.map((r) => r.ymin));
   const ncol = Math.round((xmax - xmin) / res);
   const nrow = Math.round((ymax - ymin) / res);
-  const values = new Float64Array(nrow * ncol).fill(NaN);
+  const values = new Float32Array(nrow * ncol).fill(NaN); // the precision of the tiles
   for (const r of rasters) {
     const c0 = Math.round((r.xmin - xmin) / res);
     const r0 = Math.round((ymax - r.ymax) / res);
@@ -255,7 +279,9 @@ export async function get_dem(data, { z = 14, buffer = 500, max_tiles = Infinity
       for (let j = 0; j < r.ncol; j++) values[(r0 + i) * ncol + c0 + j] = r.values[i * r.ncol + j];
     }
   }
-  return makeRaster(values, nrow, ncol, xmin, ymax, res, res, "EPSG:3857");
+  const dem = makeRaster([], nrow, ncol, xmin, ymax, res, res, "EPSG:3857");
+  dem.values = values; // not copied: long tracks need a large grid
+  return dropSpikes(dem);
 }
 
 // Replace ele with DEM values (or add them as ele_dem)
