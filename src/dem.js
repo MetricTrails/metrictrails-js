@@ -5,12 +5,13 @@
 // extraction, refinement and aggregation arithmetic is written out so that it
 // matches terra. GeoTIFF files are read with geotiff.js.
 //
-// get_dem() returns the DEM on its own grid (EPSG:4326), which is what R's
-// ele_correction() uses when it reads the DEM itself: the elevations are the
-// same. R's get_dem() also projects it to UTM, with GDAL; this port does not.
+// ele_correction() without a DEM gives R's elevations: from the Copernicus DEM,
+// smoothed and refined to cells of 1 m in UTM. get_dem() differs by design: R
+// returns that grid of 1 m; here, where it may not fit in memory, the DEM comes
+// smoothed on its own grid (EPSG:4326).
 
 import * as rs from "./rstats.js";
-import { asTable, checkColumns, isNA, numCol, project } from "./utils.js";
+import { asTable, checkColumns, isNA, numCol, project, toLonlat, toMetric, utmEpsg } from "./utils.js";
 
 export function makeRaster(values, nrow, ncol, xmin, ymax, xres, yres, crs) {
   return { values: Float64Array.from(values), nrow, ncol, xmin, ymax, xres, yres, crs,
@@ -247,11 +248,30 @@ export async function get_dem(data, { buffer = 500, max_tiles = Infinity, smooth
     }
   }
   if (smooth > 0) {
-    const phi = (((latMax + latMin) / 2) * Math.PI) / 180;
+    const phi = (((Math.floor((latMax + latMin) * 2) + 0.5) / 4) * Math.PI) / 180; // of the quarter of a degree: the same for any stream there
     dem = gaussianDem(dem, nrow, ncol, smooth / ((111132.92 - 559.82 * Math.cos(2 * phi) + 1.175 * Math.cos(4 * phi)) / 3600),
       smooth / ((111412.84 * Math.cos(phi) - 93.5 * Math.cos(3 * phi)) / n));
   }
   return makeRaster(dem, nrow, ncol, (c0 - 0.5) / n, 90 - (r0 - 0.5) / 3600, 1 / n, 1 / 3600, "EPSG:4326");
+}
+
+// Elevation at lon/lat from the standard grid, cells of 1 m in UTM with their edges on
+// whole metres, refined from `dem` (EPSG:4326). Only the cells used are computed.
+function extract1m(dem, lon, lat, extract) {
+  const epsg = utmEpsg(lon, lat);
+  const [px, py] = toMetric(lon, lat, epsg);
+  const cell = (xs, ys) => extractBilinear(dem, ...toLonlat(xs, ys, epsg));
+  if (extract === "simple") return cell(px.map((v) => Math.floor(v) + 0.5), py.map((v) => Math.floor(v) + 0.5));
+  const x = px.map((v) => Math.floor(v - 0.5) + 0.5);
+  const y = py.map((v) => Math.floor(v - 0.5) + 0.5);
+  const x1 = x.map((v) => v + 1);
+  const y1 = y.map((v) => v + 1);
+  const [a, b, c, d] = [cell(x, y), cell(x1, y), cell(x, y1), cell(x1, y1)];
+  return a.map((_, i) => {
+    const f = px[i] - x[i];
+    const g = py[i] - y[i];
+    return ((1 - f) * a[i] + f * b[i]) * (1 - g) + ((1 - f) * c[i] + f * d[i]) * g;
+  });
 }
 
 // Rows `rows` (from 0) and the fraction `cols` of the columns of a file, from the
@@ -317,10 +337,10 @@ export async function ele_correction(data, { dem = null, extract = "bilinear", r
   if (typeof dem === "string" || dem instanceof ArrayBuffer) dem = await read_raster(dem);
   const lon = numCol(data.lon);
   const lat = numCol(data.lat);
-  const elevation = (d, x, y) => (extract === "bilinear" ? extractBilinear : extractSimple)(d, ...project(x, y, "EPSG:4326", d.crs));
   let ele;
   if (dem === null) {
-    // by squares of a quarter of a degree: long streams, and stray readings, need no larger grid
+    // by squares of a quarter of a degree, each in its UTM zone: long streams, and
+    // stray readings, need no larger grid
     ele = lon.map(() => NaN);
     const squares = new Map();
     lon.forEach((x, i) => {
@@ -331,10 +351,10 @@ export async function ele_correction(data, { dem = null, extract = "bilinear", r
     });
     for (const at of squares.values()) {
       const s = { lon: at.map((i) => lon[i]), lat: at.map((i) => lat[i]) };
-      const e = elevation(await get_dem(s, { buffer: 0, read }), s.lon, s.lat);
+      const e = extract1m(await get_dem(s, { buffer: 0, read }), s.lon, s.lat, extract);
       at.forEach((i, k) => { ele[i] = e[k]; });
     }
-  } else ele = elevation(dem, lon, lat);
+  } else ele = (extract === "bilinear" ? extractBilinear : extractSimple)(dem, ...project(lon, lat, "EPSG:4326", dem.crs));
   const nNA = ele.filter((v) => Number.isNaN(v)).length;
   if (nNA) console.warn(`${nNA} readings fall outside the DEM or in its empty cells and get NA elevation.`);
   const t = asTable(data);
