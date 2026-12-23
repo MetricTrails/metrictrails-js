@@ -3,11 +3,11 @@
 // Function and argument names follow the R package; optional arguments go in
 // a final options object, e.g. sanitize_stream(data, { method: "loess" }).
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.0.9000";
 export const R_VERSION = "1.0.0";
 
-export { readStream as read_stream, readStreamText as read_stream_text, writeStream as write_stream,
-  writeStreamText as write_stream_text } from "./io.js";
+export { readStream as read_stream, readStreamBytes as read_stream_bytes, readStreamText as read_stream_text } from "./readStream.js";
+export { writeStream as write_stream, writeStreamText as write_stream_text } from "./io.js";
 export { uniform_stream } from "./uniform.js";
 export { sanitize_stream } from "./sanitize.js";
 export { resolution_stream, resample_stream } from "./resample.js";
