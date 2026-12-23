@@ -311,13 +311,30 @@ function copernicusToken() {
 }
 
 // Replace ele with DEM values (or add them as ele_dem)
-export async function ele_correction(data, { dem = null, extract = "bilinear", replace = true } = {}) {
+export async function ele_correction(data, { dem = null, extract = "bilinear", replace = true, read } = {}) {
   if (!["bilinear", "simple"].includes(extract)) throw new Error("'extract' must be 'bilinear' or 'simple'");
   checkColumns(data, ["lon", "lat"], "ele_correction");
-  if (dem === null) dem = await get_dem(data);
-  else if (typeof dem === "string" || dem instanceof ArrayBuffer) dem = await read_raster(dem);
-  const [px, py] = project(numCol(data.lon), numCol(data.lat), "EPSG:4326", dem.crs);
-  const ele = (extract === "bilinear" ? extractBilinear : extractSimple)(dem, px, py);
+  if (typeof dem === "string" || dem instanceof ArrayBuffer) dem = await read_raster(dem);
+  const lon = numCol(data.lon);
+  const lat = numCol(data.lat);
+  const elevation = (d, x, y) => (extract === "bilinear" ? extractBilinear : extractSimple)(d, ...project(x, y, "EPSG:4326", d.crs));
+  let ele;
+  if (dem === null) {
+    // by squares of a quarter of a degree: long streams, and stray readings, need no larger grid
+    ele = lon.map(() => NaN);
+    const squares = new Map();
+    lon.forEach((x, i) => {
+      if (isNA(x) || isNA(lat[i])) return;
+      const k = `${Math.floor(x * 4)} ${Math.floor(lat[i] * 4)}`;
+      if (squares.has(k)) squares.get(k).push(i);
+      else squares.set(k, [i]);
+    });
+    for (const at of squares.values()) {
+      const s = { lon: at.map((i) => lon[i]), lat: at.map((i) => lat[i]) };
+      const e = elevation(await get_dem(s, { buffer: 0, read }), s.lon, s.lat);
+      at.forEach((i, k) => { ele[i] = e[k]; });
+    }
+  } else ele = elevation(dem, lon, lat);
   const nNA = ele.filter((v) => Number.isNaN(v)).length;
   if (nNA) console.warn(`${nNA} readings fall outside the DEM or in its empty cells and get NA elevation.`);
   const t = asTable(data);

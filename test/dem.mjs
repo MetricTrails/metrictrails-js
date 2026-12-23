@@ -23,7 +23,11 @@ async function fake(south, west, rows, cols) {
 
 console.warn = () => {};
 const expected = JSON.parse(fs.readFileSync(new URL("dem/expected.json", import.meta.url)));
-for (const [name, s] of Object.entries(expected)) {
+const { far, ...streams } = expected;
+const direct = (await mt.ele_correction({ lon: far.lon.map((v) => v ?? NaN), lat: far.lat }, { read: fake })).ele;
+direct.forEach((v, i) => assert.ok(far.direct[i] === null ? Number.isNaN(v) : Math.abs(v - far.direct[i]) < 1e-6, `far ${i}: ${v}, ${far.direct[i]}`));
+console.log(`PASS  far apart: ${far.direct.length} readings`);
+for (const [name, s] of Object.entries(streams)) {
   for (const [kind, smooth] of [["raw", 0], ["smooth", 30]]) {
     const { ele } = await mt.ele_correction(s, { dem: await mt.get_dem(s, { buffer: 100, smooth, read: fake }) });
     ele.forEach((v, i) => assert.ok(s[kind][i] === null ? Number.isNaN(v) : Math.abs(v - s[kind][i]) < 1e-6, `${name} ${kind} ${i}: ${v}, ${s[kind][i]}`));
