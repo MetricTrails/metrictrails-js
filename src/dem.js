@@ -5,17 +5,12 @@
 // extraction, refinement and aggregation arithmetic is written out so that it
 // matches terra. GeoTIFF files are read with geotiff.js.
 //
-// get_dem() differs from R by design: R reprojects the Terrain Tiles mosaic to
-// UTM with GDAL (a second bilinear interpolation) before extraction. Without
-// GDAL, this port keeps the mosaic in Web Mercator (EPSG:3857), the tiles'
-// own grid, and ele_correction() projects the readings to it. Elevations are
-// therefore close to, but not identical with, R's.
+// get_dem() returns the DEM on its own grid (EPSG:4326), which is what R's
+// ele_correction() uses when it reads the DEM itself: the elevations are the
+// same. R's get_dem() also projects it to UTM, with GDAL; this port does not.
 
 import * as rs from "./rstats.js";
-import { asTable, checkColumns, isNA, numCol, pathDistance, project, segmentId, toLonlat, toMetric,
-  uniqueInOrder, utmEpsg } from "./utils.js";
-
-export const TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/geotiff/{z}/{x}/{y}.tif";
+import { asTable, checkColumns, isNA, numCol, project } from "./utils.js";
 
 export function makeRaster(values, nrow, ncol, xmin, ymax, xres, yres, crs) {
   return { values: Float64Array.from(values), nrow, ncol, xmin, ymax, xres, yres, crs,
@@ -167,105 +162,149 @@ export function resample_dem(dem, res, { method = "bilinear" } = {}) {
 
 // ---- download -----------------------------------------------------------------------------
 
-const tileX = (lon, z) => Math.floor(((lon + 180) / 360) * 2 ** z);
-const tileY = (lat, z) => {
-  const r = (lat * Math.PI) / 180;
-  return Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * 2 ** z);
-};
-
-// Slippy-map tiles that intersect a corridor of `buffer` metres around the path
-export function dem_tiles(data, { z = 14, buffer = 500 } = {}) {
-  const lon = numCol(data.lon);
-  const lat = numCol(data.lat);
-  const epsg = utmEpsg(lon, lat);
-  const [x0, y0] = toMetric(lon, lat, epsg);
-  const seg0 = segmentId(data);
-  const keep = x0.map((v, i) => !isNA(v) && !isNA(y0[i]));
-  const x = x0.filter((_, i) => keep[i]);
-  const y = y0.filter((_, i) => keep[i]);
-  const seg = seg0.filter((_, i) => keep[i]);
-  const maxLat = Math.max(...rs.naOmit(lat).map(Math.abs));
-  const tileM = (40075016.7 * Math.cos((maxLat * Math.PI) / 180)) / 2 ** z;
-  const spacing = Math.min(buffer, tileM / 2);
-  const px = [];
-  const py = [];
-  for (const s of uniqueInOrder(seg)) {
-    const rows = [];
-    seg.forEach((v, i) => { if (v === s) rows.push(i); });
-    const xs = rows.map((i) => x[i]);
-    const ys = rows.map((i) => y[i]);
-    if (rows.length === 1) { px.push(xs[0]); py.push(ys[0]); continue; }
-    const along = pathDistance(xs, ys);
-    const total = Math.max(...along);
-    const sNew = [...new Set([...rs.seqBy(0, total, Math.max(spacing, 1)), total])];
-    px.push(...rs.approx(along, xs, sNew, { ties: "mean" }));
-    py.push(...rs.approx(along, ys, sNew, { ties: "mean" }));
-  }
-  const offsets = rs.seqLength(-buffer, buffer, Math.max(2, Math.ceil((2 * buffer) / (tileM / 2)) + 1));
-  const tiles = [];
-  const seen = new Set();
-  for (const dy of offsets) {
-    for (const dx of offsets) {
-      const [lo, la] = toLonlat(px.map((v) => v + dx), py.map((v) => v + dy), epsg);
-      lo.forEach((l, i) => {
-        const key = `${tileX(l, z)},${tileY(la[i], z)}`;
-        if (!seen.has(key)) { seen.add(key); tiles.push([tileX(l, z), tileY(la[i], z)]); }
-      });
-    }
-  }
-  return { tiles, epsg, x, y };
-}
-
-// Download Terrain Tiles around the stream and mosaic them (EPSG:3857, see above)
-export async function get_dem(data, { z = 14, buffer = 500, max_tiles = Infinity, fetchFn = globalThis.fetch } = {}) {
-  checkColumns(data, ["lon", "lat"], "get_dem");
-  if (z < 1 || z > 14) throw new Error("'z' must be between 1 and 14.");
-  const { tiles } = dem_tiles(data, { z, buffer });
-  if (tiles.length > max_tiles) throw new Error(`${tiles.length} tiles needed, more than 'max_tiles'.`);
-  const rasters = [];
-  for (const [tx, ty] of tiles) {
-    const url = TILE_URL.replace("{z}", z).replace("{x}", tx).replace("{y}", ty);
-    let raster = null;
-    for (let attempt = 0; attempt < 3 && raster === null; attempt++) {
-      try {
-        const resp = await fetchFn(url);
-        if (resp.ok) raster = await read_raster(await resp.arrayBuffer());
-      } catch (e) {
-        raster = null;
+// Gaussian mean of every cell and its neighbours, up to 3 standard deviations
+// (`rows`, `cols`: in cells). Missing cells have no weight and stay missing.
+function gaussianDem(v, nrow, ncol, rows, cols) {
+  const kernel = (s) => { const r = Math.ceil(3 * s); return Float64Array.from({ length: 2 * r + 1 }, (_, i) => Math.exp(-((i - r) ** 2) / (2 * s * s))); };
+  const along = (m, w, step, n, starts) => {
+    const r = (w.length - 1) / 2;
+    const out = new Float64Array(m.length);
+    for (const s of starts) {
+      for (let i = 0; i < n; i++) {
+        let acc = 0;
+        for (let k = Math.max(-r, -i); k <= Math.min(r, n - 1 - i); k++) acc += w[k + r] * m[s + (i + k) * step];
+        out[s + i * step] = acc;
       }
     }
-    if (raster === null) throw new Error(`Could not download a valid tile from ${url}`);
-    rasters.push(raster);
-  }
-  // mosaic on the common Web Mercator grid of the tiles
-  const res = rasters[0].xres;
-  const xmin = Math.min(...rasters.map((r) => r.xmin));
-  const ymax = Math.max(...rasters.map((r) => r.ymax));
-  const xmax = Math.max(...rasters.map((r) => r.xmax));
-  const ymin = Math.min(...rasters.map((r) => r.ymin));
-  const ncol = Math.round((xmax - xmin) / res);
-  const nrow = Math.round((ymax - ymin) / res);
-  const values = new Float64Array(nrow * ncol).fill(NaN);
-  for (const r of rasters) {
-    const c0 = Math.round((r.xmin - xmin) / res);
-    const r0 = Math.round((ymax - r.ymax) / res);
-    for (let i = 0; i < r.nrow; i++) {
-      for (let j = 0; j < r.ncol; j++) values[(r0 + i) * ncol + c0 + j] = r.values[i * r.ncol + j];
+    return out;
+  };
+  const top = Array.from({ length: ncol }, (_, i) => i);
+  const left = Array.from({ length: nrow }, (_, i) => i * ncol);
+  const both = (m) => along(along(m, kernel(rows), ncol, nrow, top), kernel(cols), 1, ncol, left);
+  const num = both(v.map((x) => (Number.isNaN(x) ? 0 : x)));
+  const den = both(v.map((x) => (Number.isNaN(x) ? 0 : 1)));
+  return v.map((x, i) => (Number.isNaN(x) ? NaN : num[i] / den[i]));
+}
+
+// The Copernicus DEM GLO-30 around a stream, smoothed, on its own grid (EPSG:4326).
+// The files hold 1 by 1 degree: 3600 rows and, by latitude, 3600 to 360 columns; the
+// centre of their first cell is their north-west corner. Where a stream crosses
+// files of different width, all take the finest one.
+export async function get_dem(data, { buffer = 500, max_tiles = Infinity, smooth = 30, read = readCopernicus } = {}) {
+  checkColumns(data, ["lon", "lat"], "get_dem");
+  const lon0 = numCol(data.lon);
+  const lat0 = numCol(data.lat);
+  const ok = lon0.map((v, i) => !isNA(v) && !isNA(lat0[i]));
+  const lon = lon0.filter((_, i) => ok[i]);
+  const lat = lat0.filter((_, i) => ok[i]);
+  const range = (v) => v.reduce(([a, b], x) => [Math.min(a, x), Math.max(b, x)], [Infinity, -Infinity]);
+  const [latMin, latMax] = range(lat);
+  const [lonMin, lonMax] = range(lon);
+  const margin = buffer + 3 * smooth + 70; // 70 m: the two cells of the interpolation
+  const dlat = margin / 110574;
+  const dlon = margin / (111320 * Math.cos((Math.min(Math.max(Math.abs(latMin), Math.abs(latMax)) + dlat, 89) * Math.PI) / 180));
+  const tiles = new Map();
+  lon.forEach((x, i) => {
+    for (const dy of [-1, 0, 1]) {
+      for (const dx of [-1, 0, 1]) {
+        const t = [Math.ceil(lat[i] + dy * dlat) - 1, Math.floor(x + dx * dlon)];
+        tiles.set(t.join(), t);
+      }
+    }
+  });
+  if (tiles.size > max_tiles) throw new Error(`${tiles.size} tiles needed, more than 'max_tiles'.`);
+
+  // the part of every file under the stream
+  const parts = (await Promise.all([...tiles.values()].map(async ([south, west]) => {
+    const near = lat.map((y, i) => y + dlat > south && y - dlat <= south + 1 && lon[i] + dlon >= west && lon[i] - dlon < west + 1);
+    if (!near.includes(true)) return null;
+    const [y0, y1] = range(lat.filter((_, i) => near[i]));
+    const [x0, x1] = range(lon.filter((_, i) => near[i]));
+    const rows = [Math.max(Math.floor((south + 1 - y1 - dlat) * 3600), 0), Math.min(Math.ceil((south + 1 - y0 + dlat) * 3600), 3599)];
+    const cols = [Math.max(x0 - dlon - west, 0), Math.min(x1 + dlon - west, 1)];
+    const part = await read(south, west, rows, cols);
+    return part && { ...part, south, west, row0: rows[0], nrow: rows[1] - rows[0] + 1 };
+  }))).filter(Boolean);
+  const n = parts.length ? Math.max(...parts.map((p) => p.width)) : 3600;
+  const r0 = Math.floor((90 - latMax - dlat) * 3600);
+  const r1 = Math.ceil((90 - latMin + dlat) * 3600);
+  const c0 = Math.floor((lonMin - dlon) * n);
+  const c1 = Math.ceil((lonMax + dlon) * n);
+  const nrow = r1 - r0 + 1;
+  const ncol = c1 - c0 + 1;
+  let dem = new Float64Array(nrow * ncol).fill(NaN);
+  for (const p of parts) {
+    const w = p.values.length / p.nrow;
+    for (let c = Math.max(c0, p.west * n); c <= Math.min(c1, p.west * n + n - 1); c++) {
+      const x = ((c - p.west * n) * p.width) / n - p.col0;
+      if (x < 0 || x > w - 1) continue;
+      const j = Math.floor(x);
+      const k = Math.min(j + 1, w - 1);
+      for (let i = 0; i < p.nrow; i++) {
+        const r = (89 - p.south) * 3600 + p.row0 + i;
+        if (r >= r0 && r <= r1) dem[(r - r0) * ncol + c - c0] = (1 - x + j) * p.values[i * w + j] + (x - j) * p.values[i * w + k];
+      }
     }
   }
-  return makeRaster(values, nrow, ncol, xmin, ymax, res, res, "EPSG:3857");
+  if (smooth > 0) {
+    const phi = (((latMax + latMin) / 2) * Math.PI) / 180;
+    dem = gaussianDem(dem, nrow, ncol, smooth / ((111132.92 - 559.82 * Math.cos(2 * phi) + 1.175 * Math.cos(4 * phi)) / 3600),
+      smooth / ((111412.84 * Math.cos(phi) - 93.5 * Math.cos(3 * phi)) / n));
+  }
+  return makeRaster(dem, nrow, ncol, (c0 - 0.5) / n, 90 - (r0 - 0.5) / 3600, 1 / n, 1 / 3600, "EPSG:4326");
+}
+
+// Rows `rows` (from 0) and the fraction `cols` of the columns of a file, from the
+// Microsoft Planetary Computer: { values, width, col0 }, or null for a file that
+// does not exist (sea).
+async function readCopernicus(south, west, rows, cols) {
+  const lon = ((((west + 180) % 360) + 360) % 360) - 180;
+  const name = `Copernicus_DSM_COG_10_${south < 0 ? "S" : "N"}${String(Math.abs(south)).padStart(2, "0")}_00_${lon < 0 ? "W" : "E"}${String(Math.abs(lon)).padStart(3, "0")}_00_DEM`;
+  let error;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const url = `https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/${name}.tif?${await copernicusToken()}`;
+      const { status } = await fetch(url, { method: "HEAD" });
+      if (status === 404) return null;
+      if (status !== 200) throw new Error(`status ${status}`);
+      const { fromUrl } = await import("geotiff");
+      const image = await (await fromUrl(url)).getImage();
+      const width = image.getWidth();
+      const col0 = Math.min(Math.floor(cols[0] * width), width - 1);
+      const col1 = Math.min(Math.ceil(cols[1] * width), width - 1);
+      const [values] = await image.readRasters({ window: [col0, rows[0], col1 + 1, rows[1] + 1] });
+      return { values, width, col0 };
+    } catch (e) {
+      error = e;
+    }
+  }
+  throw new Error(`Could not read the Copernicus DEM (${name}): ${error.message}`);
+}
+
+// The anonymous pass of the Planetary Computer, good for some 45 minutes
+let pass = null;
+function copernicusToken() {
+  if (!pass || Date.now() - pass.time > 30 * 60000) {
+    const token = fetch("https://planetarycomputer.microsoft.com/api/sas/v1/token/cop-dem-glo-30").then(async (r) => {
+      if (!r.ok) throw new Error(`token: status ${r.status}`);
+      return (await r.json()).token;
+    });
+    token.catch(() => { pass = null; });
+    pass = { time: Date.now(), token };
+  }
+  return pass.token;
 }
 
 // Replace ele with DEM values (or add them as ele_dem)
-export async function ele_correction(data, { dem = null, z = 14, extract = "bilinear", replace = true } = {}) {
+export async function ele_correction(data, { dem = null, extract = "bilinear", replace = true } = {}) {
   if (!["bilinear", "simple"].includes(extract)) throw new Error("'extract' must be 'bilinear' or 'simple'");
   checkColumns(data, ["lon", "lat"], "ele_correction");
-  if (dem === null) dem = await get_dem(data, { z });
+  if (dem === null) dem = await get_dem(data);
   else if (typeof dem === "string" || dem instanceof ArrayBuffer) dem = await read_raster(dem);
   const [px, py] = project(numCol(data.lon), numCol(data.lat), "EPSG:4326", dem.crs);
   const ele = (extract === "bilinear" ? extractBilinear : extractSimple)(dem, px, py);
   const nNA = ele.filter((v) => Number.isNaN(v)).length;
-  if (nNA) console.warn(`${nNA} readings fall outside the DEM and get NA elevation.`);
+  if (nNA) console.warn(`${nNA} readings fall outside the DEM or in its empty cells and get NA elevation.`);
   const t = asTable(data);
   if (replace) t.ele = ele;
   else t.ele_dem = ele;

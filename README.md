@@ -22,5 +22,5 @@ Function and argument names are those of the R package; optional arguments go in
 * `resample_dem(method = "bilinear")`: terra computes in 32-bit floats; differences up to 0.1 mm.
 * `read_stream_bytes(content, { name })` reads the content of a GPX, TCX, KML, KMZ or FIT file (the format is the extension of `name`) and returns a promise. A page that only loads files can import `src/readStream.js` alone: it has no dependencies.
 * `read_stream_text()` parses GPX directly instead of going through GDAL; it has been checked on the package's example files only.
-* `get_dem()` differs by design: R reprojects the Terrain Tiles mosaic to UTM with GDAL before extracting elevation; this port keeps the mosaic in Web Mercator and `ele_correction()` projects the readings to it. Elevations are close to R's but not identical. Pass a DEM made by R (GeoTIFF) for identical results.
+* `get_dem()` returns the DEM on its own grid (EPSG:4326), the one R's `ele_correction()` uses when it reads the DEM itself, so the elevations are the same. R's `get_dem()` also projects it to UTM; this port does not.
 * Projections use proj4js, which agrees with PROJ to about 1e-10 m in UTM.
