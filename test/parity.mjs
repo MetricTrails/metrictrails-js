@@ -133,9 +133,10 @@ async function runCase(name, spec, golden) {
     if (fun === "read_stream") {
       result = mt.read_stream_text(fs.readFileSync(extdata(args.file), "utf8"));
     } else if (fun === "write_stream") {
+      const format = args.format ?? "gpx";
       const text = mt.write_stream_text(inputs.data, args);
-      const want = fs.readFileSync(path.join(d, "output.gpx"), "utf8").replace(/\r\n/g, "\n");
-      return { ok: text === want, worst: 0, msgs: text === want ? [] : ["GPX text differs"] };
+      const want = fs.readFileSync(path.join(d, `output.${format}`), "utf8").replace(/\r\n/g, "\n");
+      return { ok: text === want, worst: 0, msgs: text === want ? [] : [`${format} text differs`] };
     } else if (fun === "resample_dem") {
       const dem = await mt.read_raster(extdata(args.dem));
       const r = mt.resample_dem(dem, args.res, { method: args.method });
@@ -147,7 +148,7 @@ async function runCase(name, spec, golden) {
         args.method === "bilinear" ? 1e-3 : ATOL);
       return { ok: c.ok, worst: c.worst, msgs: c.ok ? [] : [c.msg] };
     } else if (fun === "ele_correction") {
-      const dem = await mt.read_raster(extdata(args.dem));
+      const dem = args.dem ? await mt.read_raster(extdata(args.dem)) : null; // null: the Copernicus DEM, online
       result = await mt.ele_correction(inputs.data, { ...args, dem });
     } else if (fun === "tobler_speed") {
       result = { speed: mt.tobler_speed(inputs.data.slope, args.params) };
