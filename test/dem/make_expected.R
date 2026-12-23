@@ -36,6 +36,8 @@ out = lapply(streams, function(s) {
 # without a DEM: read by squares, for streams of any extent
 far = rbind(streams$santiago, streams$wider_files, streams$gap, streams$origin, data.frame(lon = c(150.1, -70.75, NA), lat = c(-33.9, -33.25, 1)))
 assignInNamespace("read_copernicus", fake, "metrictrails")
-out$far = c(as.list(far), direct = list(suppressWarnings(ele_correction(far))$ele),
-            nearest = list(suppressWarnings(ele_correction(far, extract = "simple"))$ele))
+far$segment = rep(seq_len(5), c(40, 40, 40, 40, 3))
+out$far = c(as.list(far), fitted = list(suppressWarnings(ele_correction(far))$ele),
+            direct = list(suppressWarnings(ele_correction(far, pos_error = 0))$ele),
+            nearest = list(suppressWarnings(ele_correction(far, extract = "simple", pos_error = 0))$ele))
 writeLines(jsonlite::toJSON(out, digits = NA, na = "null", pretty = FALSE), "test/dem/expected.json")

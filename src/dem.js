@@ -11,7 +11,7 @@
 // smoothed on its own grid (EPSG:4326).
 
 import * as rs from "./rstats.js";
-import { asTable, checkColumns, isNA, numCol, project, toLonlat, toMetric, utmEpsg } from "./utils.js";
+import { asTable, checkColumns, isNA, numCol, project, segmentId, toLonlat, toMetric, utmEpsg } from "./utils.js";
 
 export function makeRaster(values, nrow, ncol, xmin, ymax, xres, yres, crs) {
   return { values: Float64Array.from(values), nrow, ncol, xmin, ymax, xres, yres, crs,
@@ -274,6 +274,117 @@ function extract1m(dem, lon, lat, extract) {
   });
 }
 
+// Slope of the ground (rise over run) to the east and to the north, over two cells.
+function slopeDem(dem, lon, lat) {
+  const { xres: dx, yres: dy } = dem;
+  const at = (ox, oy) => extractBilinear(dem, lon.map((v) => v + ox), lat.map((v) => v + oy));
+  const [e, w, n, s] = [at(dx, 0), at(-dx, 0), at(0, dy), at(0, -dy)];
+  return [e.map((v, i) => (v - w[i]) / (2 * dx * 111320 * Math.cos((lat[i] * Math.PI) / 180))),
+    n.map((v, i) => (v - s[i]) / (2 * dy * 111132))];
+}
+
+// Elevation fitted along the track: the smoothest profile that agrees with the DEM
+// within its error. That error is 0.3 m on the flat, and grows with the slope across the
+// track, where a few metres aside (`posError`) is another elevation. Climbing straight
+// up, the slope across is zero and the DEM is followed closely.
+function fitTrack(lon, lat, ele, east, north, segment, posError) {
+  const out = ele.slice();
+  const kx = lat.map((v) => 111320 * Math.cos((v * Math.PI) / 180));
+  const segments = new Map();
+  segment.forEach((g, i) => {
+    if (isNA(lon[i]) || isNA(lat[i])) return;
+    if (segments.has(g)) segments.get(g).push(i);
+    else segments.set(g, [i]);
+  });
+  for (const rows of segments.values()) {
+    const n = rows.length;
+    if (n < 4) continue;
+    const s = [0];
+    for (let i = 1; i < n; i++) {
+      const [a, b] = [rows[i - 1], rows[i]];
+      const dx = (lon[b] - lon[a]) * kx[b];
+      const dy = (lat[b] - lat[a]) * 111132;
+      s.push(s[i - 1] + Math.sqrt(dx * dx + dy * dy));
+    }
+
+    // the slope across the track, from its direction over the 15 m before and after
+    // (apart, so that turning back does not cancel them)
+    const across = [];
+    let from = 0;
+    let to = 0;
+    for (let i = 0; i < n; i++) {
+      while (from + 1 < n && s[from + 1] <= s[i] - 15) from++;
+      while (to < n - 1 && s[to] < s[i] + 15) to++;
+      const r = rows[i];
+      let sum = 0;
+      let chord = 0;
+      for (const o of [rows[from], rows[to]]) {
+        const dx = (lon[o] - lon[r]) * kx[r];
+        const dy = (lat[o] - lat[r]) * 111132;
+        sum += Math.abs(dx * north[r] - dy * east[r]);
+        chord += Math.sqrt(dx * dx + dy * dy);
+      }
+      const v = chord < 1 ? Math.sqrt(east[r] ** 2 + north[r] ** 2) : sum / chord;
+      across.push(Number.isNaN(v) ? 0 : v);
+    }
+
+    // readings closer than half a metre are one knot
+    const first = [0];
+    const knot = [];
+    for (let i = 0; i < n; i++) {
+      if (s[i] - s[first.at(-1)] >= 0.5) first.push(i);
+      knot.push(first.length - 1);
+    }
+    const k = first.length;
+    if (first.filter((i) => !Number.isNaN(ele[rows[i]])).length < 4) continue;
+    const h = first.slice(1).map((i, j) => s[i] - s[first[j]]);
+    const y = first.map((i) => (Number.isNaN(ele[rows[i]]) ? 0 : ele[rows[i]]));
+    const w = first.map((i, j) => (Number.isNaN(ele[rows[i]]) ? 0
+      : Math.min((h[Math.max(j - 1, 0)] + h[Math.min(j, k - 2)]) / 2, 30) / 10 / ((across[i] * posError) ** 2 + 0.3 ** 2)));
+    const z = smoothProfile(y, w, h, 3000);
+    rows.forEach((r, i) => { if (!Number.isNaN(ele[r])) out[r] = z[knot[i]]; });
+  }
+  return out;
+}
+
+// The profile that minimises sum(w * (z - y)^2) + lambda * (integral of the squared
+// second derivative), at knots `h` metres apart: a system of five diagonals.
+function smoothProfile(y, w, h, lambda) {
+  const n = y.length;
+  const a = Float64Array.from(w); // the diagonal, and the first and second ones above it
+  const b = new Float64Array(n);
+  const d = new Float64Array(n);
+  for (let i = 1; i < n - 1; i++) {
+    const p = 1 / h[i - 1];
+    const q = 1 / h[i];
+    const m = -(p + q);
+    const l = (lambda * 2) / (h[i - 1] + h[i]);
+    a[i - 1] += l * p * p;
+    a[i] += l * m * m;
+    a[i + 1] += l * q * q;
+    b[i - 1] += l * p * m;
+    b[i] += l * m * q;
+    d[i - 1] += l * p * q;
+  }
+  const z = Float64Array.from(y, (v, i) => v * w[i]);
+  for (let i = 0; i < n; i++) { // LDL' factors, in place
+    if (i > 0) {
+      a[i] -= b[i - 1] ** 2 * a[i - 1];
+      z[i] -= b[i - 1] * z[i - 1];
+      b[i] -= b[i - 1] * d[i - 1] * a[i - 1];
+    }
+    if (i > 1) {
+      a[i] -= d[i - 2] ** 2 * a[i - 2];
+      z[i] -= d[i - 2] * z[i - 2];
+    }
+    b[i] /= a[i];
+    d[i] /= a[i];
+  }
+  for (let i = 0; i < n; i++) z[i] /= a[i];
+  for (let i = n - 2; i >= 0; i--) z[i] -= b[i] * z[i + 1] + (i < n - 2 ? d[i] * z[i + 2] : 0);
+  return z;
+}
+
 // Rows `rows` (from 0) and the fraction `cols` of the columns of a file, from the
 // Microsoft Planetary Computer: { values, width, col0 }, or null for a file that
 // does not exist (sea).
@@ -331,7 +442,7 @@ function copernicusToken() {
 }
 
 // Replace ele with DEM values (or add them as ele_dem)
-export async function ele_correction(data, { dem = null, extract = "bilinear", replace = true, read } = {}) {
+export async function ele_correction(data, { dem = null, extract = "bilinear", replace = true, pos_error = 10, read } = {}) {
   if (!["bilinear", "simple"].includes(extract)) throw new Error("'extract' must be 'bilinear' or 'simple'");
   checkColumns(data, ["lon", "lat"], "ele_correction");
   if (typeof dem === "string" || dem instanceof ArrayBuffer) dem = await read_raster(dem);
@@ -342,6 +453,8 @@ export async function ele_correction(data, { dem = null, extract = "bilinear", r
     // by squares of a quarter of a degree, each in its UTM zone: long streams, and
     // stray readings, need no larger grid
     ele = lon.map(() => NaN);
+    const east = lon.map(() => NaN);
+    const north = lon.map(() => NaN);
     const squares = new Map();
     lon.forEach((x, i) => {
       if (isNA(x) || isNA(lat[i])) return;
@@ -351,9 +464,12 @@ export async function ele_correction(data, { dem = null, extract = "bilinear", r
     });
     for (const at of squares.values()) {
       const s = { lon: at.map((i) => lon[i]), lat: at.map((i) => lat[i]) };
-      const e = extract1m(await get_dem(s, { buffer: 0, read }), s.lon, s.lat, extract);
-      at.forEach((i, k) => { ele[i] = e[k]; });
+      const grid = await get_dem(s, { buffer: 0, read });
+      const e = extract1m(grid, s.lon, s.lat, extract);
+      const [sx, sy] = slopeDem(grid, s.lon, s.lat);
+      at.forEach((i, k) => { ele[i] = e[k]; east[i] = sx[k]; north[i] = sy[k]; });
     }
+    if (pos_error > 0) ele = fitTrack(lon, lat, ele, east, north, segmentId(asTable(data)), pos_error);
   } else ele = (extract === "bilinear" ? extractBilinear : extractSimple)(dem, ...project(lon, lat, "EPSG:4326", dem.crs));
   const nNA = ele.filter((v) => Number.isNaN(v)).length;
   if (nNA) console.warn(`${nNA} readings fall outside the DEM or in its empty cells and get NA elevation.`);
