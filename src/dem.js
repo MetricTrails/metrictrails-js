@@ -230,6 +230,8 @@ export async function get_dem(data, { z = 14, buffer = 500, max_tiles = Infinity
       try {
         const resp = await fetchFn(url);
         if (resp.ok) raster = await read_raster(await resp.arrayBuffer());
+        // voids become NA before any interpolation, declared by the file or not (-32768)
+        if (raster) raster.values = raster.values.map((v) => (v < -11000 ? NaN : v));
       } catch (e) {
         raster = null;
       }
@@ -265,7 +267,7 @@ export async function ele_correction(data, { dem = null, z = 14, extract = "bili
   const [px, py] = project(numCol(data.lon), numCol(data.lat), "EPSG:4326", dem.crs);
   const ele = (extract === "bilinear" ? extractBilinear : extractSimple)(dem, px, py);
   const nNA = ele.filter((v) => Number.isNaN(v)).length;
-  if (nNA) console.warn(`${nNA} readings fall outside the DEM and get NA elevation.`);
+  if (nNA) console.warn(`${nNA} readings fall outside the DEM or in its voids and get NA elevation.`);
   const t = asTable(data);
   if (replace) t.ele = ele;
   else t.ele_dem = ele;
