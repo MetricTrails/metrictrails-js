@@ -267,6 +267,14 @@ async function kmzText(bytes, name) {
   throw new Error(`No KML document found in ${name}.`);
 }
 
+// the values of one SimpleArrayData of a track; NaN when it is not there or
+// does not have one value per reading
+function kmlArray(block, name, n) {
+  const array = new RegExp(`<(?:[A-Za-z0-9_]+:)?SimpleArrayData[^>]*\\sname="${name}"[^>]*>([\\s\\S]*?)(?:</(?:[A-Za-z0-9_]+:)?SimpleArrayData|$)`).exec(block);
+  const value = array ? array[1].match(/<(?:[A-Za-z0-9_]+:)?value(?:\s*\/>|>[^<]*)/g) || [] : [];
+  return value.length === n ? value.map((v) => num(v.replace(/^[^>]*>/, ""))) : new Array(n).fill(NaN);
+}
+
 function kmlPoints(raw) {
   const text = raw.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
   const tags = xmlTags(text, ["Track", "when", "coord", "LineString", "LinearRing", "Point", "coordinates"]);
@@ -275,21 +283,25 @@ function kmlPoints(raw) {
     .replace(/<[\s\S]*$/, "").trim();
   const shapes = [];
   tags.forEach((tag, i) => {
-    if (["Track", "LineString", "LinearRing", "Point"].includes(tag.name)) shapes.push({ name: tag.name, when: [], coord: [], coordinates: [] });
+    if (["Track", "LineString", "LinearRing", "Point"].includes(tag.name)) shapes.push({ name: tag.name, start: tag.start, when: [], coord: [], coordinates: [] });
     else if (shapes.length) shapes[shapes.length - 1][tag.name].push(value(i));
   });
   const points = [];
   shapes.forEach((shape, key) => {
     let xyz;
     let time = null;
+    let sensors = [];
     if (shape.name === "Track") {
       xyz = shape.coord.map((v) => v.split(/\s+/));
+      const block = text.slice(shape.start, shapes[key + 1]?.start);
+      sensors = SENSORS.map((c) => [c, kmlArray(block, c, xyz.length)]);
       if (shape.when.length === xyz.length) time = shape.when.map(isoSeconds);
     } else if (shape.name === "LineString") {
       xyz = shape.coordinates.flatMap((v) => v.split(/\s+/)).filter((v) => v !== "").map((v) => v.split(","));
     } else return;
     xyz.forEach((v, i) => points.push({ layer: shape.name === "Track" ? "track" : "route", key,
-      lon: num(v[0]), lat: num(v[1]), ele: num(v[2]), timestamp: time ? time[i] : NaN }));
+      lon: num(v[0]), lat: num(v[1]), ele: num(v[2]), timestamp: time ? time[i] : NaN,
+      ...Object.fromEntries(sensors.map(([c, v]) => [c, v[i]])) }));
   });
   return points;
 }

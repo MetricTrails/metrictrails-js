@@ -1,6 +1,6 @@
 // Naming convention (port of R/uniform_stream.R).
 
-import { asTable, checkColumns, columnKind, isNA, names, numCol, reorder } from "./utils.js";
+import { asTable, checkColumns, columnKind, isNA, minOf, names, numCol, reorder } from "./utils.js";
 
 const DICTIONARY = {
   lon: ["lon", "lng", "long", "longitude", "position_long", "position_lon"],
@@ -84,7 +84,7 @@ export function uniform_stream(data) {
   if ("timestamp" in t) {
     const secs = toSeconds(t.timestamp);
     const ok = secs.filter((s) => !Number.isNaN(s));
-    const min = ok.length ? Math.min(...ok) : NaN;
+    const min = ok.length ? minOf(ok) : NaN;
     t.timestamp = secs.map((s) => (Number.isNaN(s) ? null : new Date(Math.round(s * 1000))));
     t.time = secs.map((s) => s - min);
   } else if ("time" in t) {

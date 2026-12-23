@@ -148,11 +148,17 @@ export function project(a, b, from, to) {
   return [xs, ys];
 }
 
+// Math.min(), Math.max() and push() of a whole column: passed as arguments, a
+// recording of more than a day (100,000 readings or so) overflows the stack
+export const minOf = (v) => v.reduce((a, b) => Math.min(a, b), Infinity);
+export const maxOf = (v) => v.reduce((a, b) => Math.max(a, b), -Infinity);
+export const pushAll = (out, v) => v.forEach((x) => out.push(x));
+
 export function utmEpsg(lon, lat) {
   const lo = naOmit(lon);
   const la = naOmit(lat);
-  const lon0 = (Math.min(...lo) + Math.max(...lo)) / 2;
-  const lat0 = (Math.min(...la) + Math.max(...la)) / 2;
+  const lon0 = (minOf(lo) + maxOf(lo)) / 2;
+  const lat0 = (minOf(la) + maxOf(la)) / 2;
   let zone = Math.floor((lon0 + 180) / 6) + 1;
   zone = Math.min(Math.max(zone, 1), 60);
   return lat0 < 0 ? 32700 + zone : 32600 + zone;

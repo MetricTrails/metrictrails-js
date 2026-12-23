@@ -6,7 +6,7 @@
   "main": "src/index.js",
   "exports": { ".": "./src/index.js" },
   "files": ["src", "extdata"],
-  "scripts": { "test": "node test/readers.mjs && node test/parity.mjs ../parity/golden" },
+  "scripts": { "test": "node test/readers.mjs && node test/write.mjs && node test/parity.mjs ../parity/golden" },
   "dependencies": { "proj4": "2.22.0", "geotiff": "3.0.5" },
   "license": "MIT",
   "author": "Raimundo Sanchez",

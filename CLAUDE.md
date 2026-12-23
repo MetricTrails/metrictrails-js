@@ -26,4 +26,4 @@ CRAN is the source of truth; this code is a translation, not a reimplementation.
 
 Test: node test/parity.mjs golden
 
-Readers (no golden cases needed): node test/readers.mjs
+Readers and writers (no golden cases needed): node test/readers.mjs, node test/write.mjs

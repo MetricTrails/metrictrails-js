@@ -1,7 +1,7 @@
 // Spatial resolution and resampling (port of R/resample_stream.R).
 
 import * as rs from "./rstats.js";
-import { asTable, attrs, checkColumns, columnKind, isFirstOfSegment, names, numCol, pathDistance, reorder,
+import { asTable, attrs, checkColumns, columnKind, isFirstOfSegment, maxOf, names, numCol, pathDistance, pushAll, reorder,
   segmentId, toLonlat, toMetric, uniqueInOrder, utmEpsg } from "./utils.js";
 
 // Distribution of the distance between consecutive readings and the Nyquist
@@ -38,7 +38,7 @@ export function resolution_stream(data, { q = 0.9, idle = 0.1 } = {}) {
     mean: [rs.rMean(moving)],
     sd: [rs.rSd(moving)],
     q05: [qs[0]], q25: [qs[1]], q50: [qs[2]], q75: [qs[3]], q95: [qs[4]],
-    max: [Math.max(...moving)],
+    max: [maxOf(moving)],
     q: [q],
     res: [rs.quantile7(moving, q)],
   };
@@ -123,13 +123,13 @@ export function resample_stream(data, { res = "nyquist", q = 0.9, method = "arcl
         return sDense[pointer];
       });
     }
-    out.x.push(...rs.approx(sOrig, x, sNew, { ties: "mean" }));
-    out.y.push(...rs.approx(sOrig, y, sNew, { ties: "mean" }));
+    pushAll(out.x, rs.approx(sOrig, x, sNew, { ties: "mean" }));
+    pushAll(out.y, rs.approx(sOrig, y, sNew, { ties: "mean" }));
     for (const c of numericCols) {
       const v = rows.map((i) => t[c][i]);
       const ok = v.map((a) => !Number.isNaN(a));
       const nOk = ok.filter(Boolean).length;
-      out[c].push(...(nOk >= 2 ? rs.approx(sOrig.filter((_, i) => ok[i]), v.filter((_, i) => ok[i]), sNew, { ties: "mean", rule: 2 })
+      pushAll(out[c], (nOk >= 2 ? rs.approx(sOrig.filter((_, i) => ok[i]), v.filter((_, i) => ok[i]), sNew, { ties: "mean", rule: 2 })
         : sNew.map(() => NaN)));
     }
     for (const c of timeCols) {
@@ -138,12 +138,12 @@ export function resample_stream(data, { res = "nyquist", q = 0.9, method = "arcl
       const vals = ok.filter(Boolean).length >= 2
         ? rs.approx(sOrig.filter((_, i) => ok[i]), v.filter((_, i) => ok[i]), sNew, { ties: "mean", rule: 2 })
         : sNew.map(() => NaN);
-      out[c].push(...vals.map((secs) => (Number.isNaN(secs) ? null : new Date(Math.round(secs * 1000)))));
+      pushAll(out[c], vals.map((secs) => (Number.isNaN(secs) ? null : new Date(Math.round(secs * 1000)))));
     }
     const before = rs.findInterval(sNew, sOrig, true).map((b) => Math.max(b, 1) - 1);
     for (const c of otherCols) {
-      if (c === "segment") out[c].push(...sNew.map(() => t.segment[rows[0]]));
-      else out[c].push(...before.map((b) => t[c][rows[b]]));
+      if (c === "segment") pushAll(out[c], sNew.map(() => t.segment[rows[0]]));
+      else pushAll(out[c], before.map((b) => t[c][rows[b]]));
     }
     pieces++;
   }
