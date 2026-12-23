@@ -263,22 +263,37 @@ async function readCopernicus(south, west, rows, cols) {
   let error;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const url = `https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/${name}.tif?${await copernicusToken()}`;
-      const { status } = await fetch(url, { method: "HEAD" });
-      if (status === 404) return null;
-      if (status !== 200) throw new Error(`status ${status}`);
-      const { fromUrl } = await import("geotiff");
-      const image = await (await fromUrl(url)).getImage();
+      const image = await openCopernicus(name);
+      if (!image) return null;
       const width = image.getWidth();
       const col0 = Math.min(Math.floor(cols[0] * width), width - 1);
       const col1 = Math.min(Math.ceil(cols[1] * width), width - 1);
       const [values] = await image.readRasters({ window: [col0, rows[0], col1 + 1, rows[1] + 1] });
       return { values, width, col0 };
     } catch (e) {
+      files.delete(name);
       error = e;
     }
   }
   throw new Error(`Could not read the Copernicus DEM (${name}): ${error.message}`);
+}
+
+// The last files opened, which keep the blocks already read: nearby streams, or a
+// route being drawn, do not download them again.
+const files = new Map();
+function openCopernicus(name) {
+  const file = files.get(name) ?? (async () => {
+    const url = `https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/${name}.tif?${await copernicusToken()}`;
+    const { status } = await fetch(url, { method: "HEAD" });
+    if (status === 404) return null;
+    if (status !== 200) throw new Error(`status ${status}`);
+    const { fromUrl } = await import("geotiff");
+    return (await fromUrl(url, { cache: true })).getImage();
+  })();
+  files.delete(name);
+  files.set(name, file);
+  if (files.size > 4) files.delete(files.keys().next().value);
+  return file;
 }
 
 // The anonymous pass of the Planetary Computer, good for some 45 minutes
