@@ -1,5 +1,5 @@
-// read_stream() on every format against the R package (test/readers/expected.json,
-// made by make_expected.R). Run: node test/readers.mjs
+// read_stream() on every format, and summarise_stream(), against the R package
+// (test/readers/*.json, made by make_expected.R). Run: node test/readers.mjs
 
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +28,28 @@ for (const [file, want] of Object.entries(expected)) {
     }
   }
   if (failures === before) console.log(`PASS  ${file}`);
+}
+
+const summaries = JSON.parse(fs.readFileSync(path.join(here, "readers", "expected_summary.json"), "utf8"));
+for (const [file, cases] of Object.entries(summaries)) {
+  const own = path.join(here, "readers", file);
+  const s = mt.uniform_stream(await mt.read_stream(fs.existsSync(own) ? own : path.join(here, "..", "extdata", file)));
+  const rows = (k) => Object.fromEntries(Object.entries(s).map(([c, v]) => [c, v.slice(0, k)]));
+  const n = s.lon.length;
+  const got = {
+    whole: mt.summarise_stream(s), half: mt.summarise_stream(rows(Math.ceil(n / 2))),
+    parts: mt.summarise_stream({ ...s, segment: s.lon.map((_, i) => Math.floor(i / Math.max(2, Math.floor(n / 3)))) }),
+    arguments: mt.summarise_stream(s, { window: 30, closed_tol: 0 }), short: mt.summarise_stream(rows(2)),
+  };
+  const before = failures;
+  for (const [name, want] of Object.entries(cases)) {
+    if (Object.keys(got[name]).join() !== Object.keys(want).join()) fail(`${file} ${name}: columns ${Object.keys(got[name])}`);
+    for (const [k, w] of Object.entries(want)) {
+      const g = got[name][k]?.[0];
+      if (w === null ? !Number.isNaN(g) : !(Math.abs(g - w) <= 1e-6 + 1e-9 * Math.abs(w))) fail(`${file} ${name} ${k}: ${g}, R has ${w}`);
+    }
+  }
+  if (failures === before) console.log(`PASS  summary ${file}`);
 }
 
 const rejects = async (what, promise, pattern) => {

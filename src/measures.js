@@ -77,7 +77,7 @@ export function differential_stream(data, { distance = "utm", idle = 0.1 } = {})
   return t;
 }
 
-export function summarise_stream(data, { by = null, idle = 0.1, fractal = false } = {}) {
+export function summarise_stream(data, { by = null, idle = 0.1, fractal = false, window = 100, closed_tol = 50 } = {}) {
   const byCols = by === null ? [] : Array.isArray(by) ? by : [by];
   checkColumns(data, ["lon", "lat", ...byCols], "summarise_stream");
   const t = asTable(data);
@@ -108,7 +108,8 @@ export function summarise_stream(data, { by = null, idle = 0.1, fractal = false 
       n: idx.length,
       distance_2d: dist2,
       resolution: rs.rMean(d.delta_d.slice(1)),
-      sinuosity: dist2 / straight,
+      sinuosity: straight < closed_tol ? NaN : dist2 / straight,
+      sinuosity_local: localSinuosity(x, y, segmentId(sub), window),
       mean_turn: rs.rMean(rs.naOmit(d.turn_angle)),
       pct_idle: 100 * rs.rMean(isIdle.slice(1).map(Number)),
     });
@@ -142,6 +143,33 @@ export function summarise_stream(data, { by = null, idle = 0.1, fractal = false 
   for (const r of rows) for (const k of Object.keys(r)) if (!(k in out)) out[k] = [];
   for (const k of Object.keys(out)) out[k] = rows.map((r) => r[k]);
   return out;
+}
+
+// Mean ratio of path length to chord over windows of fixed arc length `w`
+// (x, y in metres). Windows start every w / 10 m along the path and both ends
+// are interpolated, so the result does not depend on the sampling rate.
+function localSinuosity(x, y, seg, w) {
+  const ratios = [];
+  for (const s of [...new Set(seg)]) {
+    const px = x.filter((_, i) => seg[i] === s);
+    const py = y.filter((_, i) => seg[i] === s);
+    if (px.length < 2) continue;
+    const arc = [0];
+    for (let i = 1; i < px.length; i++) arc.push(arc[i - 1] + Math.sqrt((px[i] - px[i - 1]) ** 2 + (py[i] - py[i - 1]) ** 2));
+    const total = arc[arc.length - 1];
+    if (total <= w) continue;
+    const keep = arc.map((a, i) => i === 0 || a !== arc[i - 1]);
+    const only = (v) => v.filter((_, i) => keep[i]);
+    const [ka, kx, ky] = [only(arc), only(px), only(py)];
+    const s0 = rs.seqBy(0, total - w, w / 10);
+    const s1 = s0.map((v) => v + w);
+    const [sx, sy, ex, ey] = [rs.approx(ka, kx, s0), rs.approx(ka, ky, s0), rs.approx(ka, kx, s1), rs.approx(ka, ky, s1)];
+    s0.forEach((_, i) => {
+      const chord = Math.sqrt((ex[i] - sx[i]) ** 2 + (ey[i] - sy[i]) ** 2);
+      if (!(chord <= 0)) ratios.push(w / chord);
+    });
+  }
+  return ratios.length === 0 ? NaN : rs.rMean(ratios);
 }
 
 export { names };
