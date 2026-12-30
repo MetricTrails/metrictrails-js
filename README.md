@@ -24,3 +24,32 @@ Function and argument names are those of the R package; optional arguments go in
 * `read_stream_text()` parses GPX directly instead of going through GDAL; it has been checked on the package's example files only.
 * `ele_correction()` without a DEM gives R's elevations, from cells of 1 m in UTM. `get_dem()` differs by design: R returns that grid; here, where it may not fit in memory, the DEM comes smoothed on its own grid (EPSG:4326).
 * Projections use proj4js, which agrees with PROJ to about 1e-10 m in UTM.
+
+## Rules for this port
+
+This code is a translation of the R package, not a reimplementation.
+
+- Translate the R code line by line. Same function names, same argument names
+  and defaults, same column names and column order in the outputs, same error
+  and warning messages. Do not "improve" methods here: improvements go to R first.
+- Reproduce R's numerics, not the closest library function. R's quantile type 7,
+  approx() tie rules, findInterval(), stats::filter(), loess(surface = "direct"),
+  optimize() and optim("Nelder-Mead") are reimplemented in the stats module for
+  that reason; reuse them.
+- sf::st_nearest_feature breaks exact ties through the GEOS STRtree. The strtree
+  module reproduces GEOS 3.12 packing (libstdc++ std::sort, node capacity 10) and
+  its priority queue. Use it for every 2D nearest point or nearest segment search.
+- A change is done when the parity workflow passes: every golden case made by
+  parity/make_golden.R (R repo) from the CRAN release matches this port. When R
+  adds a function or an argument, also add golden cases to make_golden.R in the
+  R repo.
+- `main` follows CRAN releases only. R_VERSION holds the R version this port
+  reproduces; the port's own version is the same number.
+- `dev` may carry a function already in the R `dev` branch, before its CRAN
+  release (decision of 23 Dec 2026, for the multi-format reader). It is merged
+  into `main` when R reaches CRAN. CHANGELOG.md says what it carries.
+- Australian English in documentation and comments.
+
+Test: node test/parity.mjs golden
+
+Readers and writers (no golden cases needed): node test/readers.mjs, node test/write.mjs
